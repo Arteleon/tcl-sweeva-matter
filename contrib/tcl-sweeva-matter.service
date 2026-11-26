@@ -1,0 +1,27 @@
+# Linux systemd user service template for tcl-sweeva-matter
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/tcl-sweeva-matter.service ~/.config/systemd/user/
+#   # Edit WorkingDirectory and ExecStart paths below to match your clone location
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tcl-sweeva-matter
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=TCL Sweeva Matter Robot Vacuum Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tcl-sweeva-matter
+ExecStart=/usr/bin/node %h/tcl-sweeva-matter/server.mjs
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

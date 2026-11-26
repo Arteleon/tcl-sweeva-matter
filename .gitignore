@@ -1,0 +1,18 @@
+# Secrets & local config (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Matter commissioning fabric keys & persistent storage (NEVER commit)
+matter-storage/
+
+# Dependencies & logs
+node_modules/
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

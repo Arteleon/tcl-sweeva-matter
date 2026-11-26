@@ -1,0 +1,29 @@
+{
+  "name": "tcl-sweeva-matter",
+  "version": "1.0.0",
+  "description": "Native Matter 1.4 Robotic Vacuum Cleaner bridge for TCL Sweeva vacuums (Apple Home, Google Home, Home Assistant)",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dry-run": "MATTER_DRY_RUN=1 node server.mjs"
+  },
+  "keywords": [
+    "tcl",
+    "sweeva",
+    "sweeva-6500",
+    "matter",
+    "apple-home",
+    "homekit",
+    "robot-vacuum",
+    "matter-js"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@matter/main": "^0.18.1",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
