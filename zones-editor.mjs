@@ -15,7 +15,7 @@ const LOGIN_URL = "https://pa.account.tcl.com/account/login?clientId=54148614";
 const CLOUD_URL_GET = "https://prod-center.aws.tcljd.com/v3/global/cloud_url_get";
 const APP_ID = "wx6e1af3fa84fbe523";
 const FETCH_TIMEOUT_MS = 15_000;
-const MAX_BODY_BYTES = 64 * 1024;
+const MAX_BODY_BYTES = 128 * 1024;
 
 const md5 = (s) => crypto.createHash("md5").update(s, "utf8").digest("hex");
 const randomNonce = (n = 16) =>
@@ -186,11 +186,23 @@ async function fetchSweevaMap() {
   };
 }
 
+function normalizeRects(z) {
+  if (Array.isArray(z?.rects) && z.rects.length > 0) return z.rects;
+  if (Array.isArray(z?.vertexs) && z.vertexs.length === 4) return [z.vertexs];
+  return [];
+}
+
 function loadZones() {
   if (!fs.existsSync(ZONES_PATH)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(ZONES_PATH, "utf8"));
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((z, idx) => ({
+      id: Number(z.id) || idx + 1,
+      name: String(z.name || `Room ${idx + 1}`),
+      areaType: z.areaType ?? null,
+      rects: normalizeRects(z),
+    }));
   } catch {
     return [];
   }
@@ -215,17 +227,24 @@ function validateZones(raw) {
       throw new Error(`Invalid areaType for "${name}"`);
     }
 
-    if (!Array.isArray(z?.vertexs) || z.vertexs.length !== 4) {
-      throw new Error(`Zone "${name}" must have 4 corner vertices`);
+    const rawRects = normalizeRects(z);
+    if (rawRects.length === 0 || rawRects.length > 10) {
+      throw new Error(`Zone "${name}" must have between 1 and 10 rectangles`);
     }
-    const vertexs = z.vertexs.map((pt) => {
-      if (!Array.isArray(pt) || pt.length !== 2) throw new Error(`Invalid vertex in "${name}"`);
-      const x = Math.round(Number(pt[0]));
-      const y = Math.round(Number(pt[1]));
-      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`Non-numeric coordinate in "${name}"`);
-      return [x, y];
+    const rects = rawRects.map((rect) => {
+      if (!Array.isArray(rect) || rect.length !== 4) {
+        throw new Error(`Each rectangle in "${name}" must have 4 corner vertices`);
+      }
+      return rect.map((pt) => {
+        if (!Array.isArray(pt) || pt.length !== 2) throw new Error(`Invalid vertex in "${name}"`);
+        const x = Math.round(Number(pt[0]));
+        const y = Math.round(Number(pt[1]));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`Non-numeric coordinate in "${name}"`);
+        return [x, y];
+      });
     });
-    out.push({ id: i + 1, name, areaType, vertexs });
+
+    out.push({ id: i + 1, name, areaType, rects });
   }
   return out;
 }
@@ -239,23 +258,33 @@ const HTML = `<!doctype html>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #11151c; color: #e6edf3; display: flex; height: 100vh; overflow: hidden; }
-  #sidebar { width: 340px; background: #161b22; border-right: 1px solid #30363d; display: flex; flex-direction: column; padding: 16px; gap: 12px; overflow-y: auto; }
+  #sidebar { width: 370px; background: #161b22; border-right: 1px solid #30363d; display: flex; flex-direction: column; padding: 16px; gap: 10px; overflow-y: auto; }
   h1 { font-size: 17px; margin: 0; }
   .sub { font-size: 12px; color: #8b949e; line-height: 1.4; }
   .btn-row { display: flex; gap: 8px; }
-  button { cursor: pointer; border: 1px solid #30363d; border-radius: 8px; padding: 8px 12px; font-size: 13px; font-weight: 600; background: #21262d; color: #e6edf3; }
-  button:hover { background: #30363d; }
-  button.primary { background: #238636; border-color: #2ea043; color: #fff; flex: 1; }
+  button { cursor: pointer; border: 1px solid #30363d; border-radius: 8px; padding: 7px 10px; font-size: 12px; font-weight: 600; background: #21262d; color: #e6edf3; }
+  button:hover:not(:disabled) { background: #30363d; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: #238636; border-color: #2ea043; color: #fff; flex: 1; font-size: 13px; padding: 8px 12px; }
   button.primary:hover { background: #2ea043; }
-  button.danger { background: transparent; border-color: #f8514955; color: #f85149; padding: 4px 8px; font-size: 12px; }
+  button.merge { background: #1f6feb; border-color: #388bfd; color: #fff; flex: 1; }
+  button.merge:hover:not(:disabled) { background: #388bfd; }
+  button.active-draw { background: #8957e5; border-color: #a371f7; color: #fff; }
+  button.danger { background: transparent; border-color: #f8514955; color: #f85149; padding: 4px 8px; }
   button.danger:hover { background: #f8514922; }
+  button.small { padding: 4px 8px; font-size: 11px; }
   #status { font-size: 12px; min-height: 18px; color: #58a6ff; }
   #status.ok { color: #3fb950; }
   #status.err { color: #f85149; }
   #zonesList { display: flex; flex-direction: column; gap: 8px; flex: 1; }
   .zone-card { background: #0d1117; border: 1px solid #30363d; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
-  .zone-top { display: flex; align-items: center; gap: 8px; }
+  .zone-card.selected { border-color: #58a6ff; background: #0d1828; }
+  .zone-card.adding { border-color: #a371f7; box-shadow: 0 0 0 1px #a371f7; }
+  .zone-top { display: flex; align-items: center; gap: 6px; }
+  .zone-actions { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+  .badge { font-size: 11px; color: #8b949e; background: #21262d; padding: 2px 7px; border-radius: 10px; }
   .swatch { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+  input[type=checkbox] { width: 15px; height: 15px; accent-color: #388bfd; cursor: pointer; flex-shrink: 0; }
   input[type=text], select { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%; }
   .legend { display: flex; gap: 12px; font-size: 11px; color: #8b949e; flex-wrap: wrap; border-top: 1px solid #30363d; padding-top: 10px; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
@@ -266,10 +295,13 @@ const HTML = `<!doctype html>
 <body>
 <div id="sidebar">
   <h1>Sweeva Zone Editor</h1>
-  <div class="sub">Click &amp; drag on your floor map to draw custom rooms/areas for <b>Apple Home</b>. Existing red No-Go zones are always preserved automatically.</div>
+  <div class="sub">Drag boxes on your floor map to create rooms. For L-shaped or irregular rooms, check 2+ rooms and click <b>Merge Selected</b> — or click <b>+ Add Box</b> on any room!</div>
   <div class="btn-row">
     <button class="primary" id="saveBtn">Save Zones to Apple Home</button>
     <button id="reloadBtn" title="Refresh floor map from TCL cloud">Reload</button>
+  </div>
+  <div class="btn-row">
+    <button class="merge" id="mergeBtn" disabled>Merge Selected Rooms (0)</button>
   </div>
   <div id="status">Loading floor map...</div>
   <div id="zonesList"></div>
@@ -309,12 +341,15 @@ const SCALE = 2;
 let mapData = null;
 let bgImage = null;
 let zones = [];
+let selectedIndices = new Set();
+let addBoxTargetIdx = null;
 let dragging = null;
 
 const canvas = document.getElementById("mapCanvas");
 const ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("status");
 const zonesListEl = document.getElementById("zonesList");
+const mergeBtn = document.getElementById("mergeBtn");
 
 function setStatus(msg, cls = "") {
   statusEl.textContent = msg;
@@ -365,7 +400,7 @@ function buildBackground() {
   bgImage = img;
 }
 
-function drawRect(vertexs, stroke, fill, label) {
+function drawRect(vertexs, stroke, fill, label, dashed = false) {
   const pts = vertexs.map(([x, y]) => mmToCanvas(x, y));
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const x = Math.min(...xs), y = Math.min(...ys);
@@ -373,12 +408,14 @@ function drawRect(vertexs, stroke, fill, label) {
   ctx.fillStyle = fill;
   ctx.fillRect(x, y, w, h);
   ctx.strokeStyle = stroke;
-  ctx.lineWidth = 2;
+  ctx.lineWidth = dashed ? 2.5 : 2;
+  if (dashed) ctx.setLineDash([6, 3]);
   ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
   if (label) {
     ctx.font = "bold 12px -apple-system, sans-serif";
     const tw = ctx.measureText(label).width;
-    ctx.fillStyle = "rgba(13,17,23,0.82)";
+    ctx.fillStyle = "rgba(13,17,23,0.84)";
     ctx.fillRect(x + 4, y + 4, tw + 10, 18);
     ctx.fillStyle = "#fff";
     ctx.fillText(label, x + 9, y + 17);
@@ -389,33 +426,35 @@ function render() {
   if (!bgImage) return;
   ctx.putImageData(bgImage, 0, 0);
 
-  // Draw No-Go zones (read-only red)
   for (const fz of (mapData.forbidZones || [])) {
     drawRect(fz.vertexs, "#f85149", "rgba(248,81,73,0.28)", "No-Go");
   }
 
-  // Draw custom zones
   zones.forEach((z, idx) => {
     const col = COLORS[idx % COLORS.length];
-    drawRect(z.vertexs, col, col + "38", z.name || ("Zone " + (idx + 1)));
+    const isSel = selectedIndices.has(idx) || addBoxTargetIdx === idx;
+    const rects = z.rects || [];
+    rects.forEach((rect, rIdx) => {
+      const lbl = rIdx === 0 ? (z.name || ("Room " + (idx + 1))) : "";
+      drawRect(rect, col, col + (isSel ? "52" : "35"), lbl, isSel);
+    });
   });
 
-  // Draw live drag box
   if (dragging) {
     const x = Math.min(dragging.x1, dragging.x2);
     const y = Math.min(dragging.y1, dragging.y2);
     const w = Math.abs(dragging.x2 - dragging.x1);
     const h = Math.abs(dragging.y2 - dragging.y1);
-    ctx.fillStyle = "rgba(88,166,255,0.25)";
+    const col = addBoxTargetIdx !== null ? COLORS[addBoxTargetIdx % COLORS.length] : "#58a6ff";
+    ctx.fillStyle = col + "40";
     ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = "#58a6ff";
+    ctx.strokeStyle = col;
     ctx.setLineDash([5, 4]);
     ctx.lineWidth = 2;
     ctx.strokeRect(x, y, w, h);
     ctx.setLineDash([]);
   }
 
-  // Draw dock
   if (mapData.chargeHandlePos) {
     const [dx, dy] = mmToCanvas(mapData.chargeHandlePos[0], mapData.chargeHandlePos[1]);
     ctx.fillStyle = "#2ea043";
@@ -428,8 +467,16 @@ function render() {
   }
 }
 
+function updateMergeButton() {
+  const n = selectedIndices.size;
+  mergeBtn.textContent = "Merge Selected Rooms (" + n + ")";
+  mergeBtn.disabled = n < 2;
+}
+
 function renderList() {
   zonesListEl.innerHTML = "";
+  updateMergeButton();
+
   if (zones.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sub";
@@ -437,12 +484,28 @@ function renderList() {
     zonesListEl.appendChild(empty);
     return;
   }
+
   zones.forEach((z, idx) => {
     const card = document.createElement("div");
-    card.className = "zone-card";
+    card.className = "zone-card"
+      + (selectedIndices.has(idx) ? " selected" : "")
+      + (addBoxTargetIdx === idx ? " adding" : "");
 
     const top = document.createElement("div");
     top.className = "zone-top";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = selectedIndices.has(idx);
+    cb.title = "Select to merge with another room";
+    cb.addEventListener("change", () => {
+      if (cb.checked) selectedIndices.add(idx);
+      else selectedIndices.delete(idx);
+      card.classList.toggle("selected", cb.checked);
+      updateMergeButton();
+      render();
+    });
+
     const sw = document.createElement("span");
     sw.className = "swatch";
     sw.style.background = COLORS[idx % COLORS.length];
@@ -461,11 +524,14 @@ function renderList() {
     delBtn.textContent = "Delete";
     delBtn.addEventListener("click", () => {
       zones.splice(idx, 1);
+      selectedIndices.clear();
+      if (addBoxTargetIdx === idx) addBoxTargetIdx = null;
+      else if (addBoxTargetIdx !== null && addBoxTargetIdx > idx) addBoxTargetIdx--;
       renderList();
       render();
     });
 
-    top.append(sw, nameInput, delBtn);
+    top.append(cb, sw, nameInput, delBtn);
 
     const sel = document.createElement("select");
     for (const [val, label] of AREA_TYPES) {
@@ -479,10 +545,85 @@ function renderList() {
       z.areaType = sel.value === "" ? null : Number(sel.value);
     });
 
-    card.append(top, sel);
+    const actions = document.createElement("div");
+    actions.className = "zone-actions";
+
+    const boxCount = (z.rects || []).length;
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = boxCount === 1 ? "1 box" : (boxCount + " boxes merged");
+
+    const rightBtns = document.createElement("div");
+    rightBtns.style.display = "flex";
+    rightBtns.style.gap = "6px";
+
+    const addBoxBtn = document.createElement("button");
+    addBoxBtn.className = "small" + (addBoxTargetIdx === idx ? " active-draw" : "");
+    addBoxBtn.textContent = addBoxTargetIdx === idx ? "Drawing into room..." : "+ Add Box";
+    addBoxBtn.addEventListener("click", () => {
+      addBoxTargetIdx = addBoxTargetIdx === idx ? null : idx;
+      if (addBoxTargetIdx !== null) {
+        setStatus('Drag on the map to add another rectangle into "' + z.name + '"', "");
+      } else {
+        setStatus("Cancelled add-box mode.", "");
+      }
+      renderList();
+      render();
+    });
+    rightBtns.appendChild(addBoxBtn);
+
+    if (boxCount > 1) {
+      const splitBtn = document.createElement("button");
+      splitBtn.className = "small";
+      splitBtn.textContent = "Split";
+      splitBtn.title = "Split merged rectangles back into separate rooms";
+      splitBtn.addEventListener("click", () => {
+        const parts = z.rects.map((rect, pIdx) => ({
+          id: 0,
+          name: pIdx === 0 ? z.name : (z.name + " " + (pIdx + 1)),
+          areaType: pIdx === 0 ? z.areaType : null,
+          rects: [rect],
+        }));
+        zones.splice(idx, 1, ...parts);
+        selectedIndices.clear();
+        addBoxTargetIdx = null;
+        renderList();
+        render();
+        setStatus('Split "' + z.name + '" into ' + parts.length + " separate boxes.", "");
+      });
+      rightBtns.appendChild(splitBtn);
+    }
+
+    actions.append(badge, rightBtns);
+    card.append(top, sel, actions);
     zonesListEl.appendChild(card);
   });
 }
+
+mergeBtn.addEventListener("click", () => {
+  if (selectedIndices.size < 2) return;
+  const idxs = Array.from(selectedIndices).sort((a, b) => a - b);
+  const firstIdx = idxs[0];
+  const mergedRects = [];
+  for (const idx of idxs) {
+    mergedRects.push(...(zones[idx].rects || []));
+  }
+  const mergedZone = {
+    id: zones[firstIdx].id,
+    name: zones[firstIdx].name,
+    areaType: zones[firstIdx].areaType,
+    rects: mergedRects,
+  };
+  for (let i = idxs.length - 1; i >= 0; i--) {
+    zones.splice(idxs[i], 1);
+  }
+  zones.splice(firstIdx, 0, mergedZone);
+  selectedIndices.clear();
+  addBoxTargetIdx = null;
+  renderList();
+  render();
+  setStatus('Merged ' + idxs.length + ' rooms into "' + mergedZone.name + '" (' + mergedRects.length + ' boxes). Click Save Zones!', "ok");
+});
 
 function getCanvasPoint(e) {
   const rect = canvas.getBoundingClientRect();
@@ -514,15 +655,26 @@ window.addEventListener("mouseup", () => {
   }
   const [x1, yTop] = canvasToMm(Math.min(d.x1, d.x2), Math.min(d.y1, d.y2));
   const [x2, yBot] = canvasToMm(Math.max(d.x1, d.x2), Math.max(d.y1, d.y2));
-  zones.push({
-    id: zones.length + 1,
-    name: "Room " + (zones.length + 1),
-    areaType: null,
-    vertexs: [[x1, yTop], [x2, yTop], [x2, yBot], [x1, yBot]],
-  });
-  renderList();
-  render();
-  setStatus("Added zone — name it and click Save Zones.", "");
+  const newRect = [[x1, yTop], [x2, yTop], [x2, yBot], [x1, yBot]];
+
+  if (addBoxTargetIdx !== null && zones[addBoxTargetIdx]) {
+    zones[addBoxTargetIdx].rects.push(newRect);
+    const targetName = zones[addBoxTargetIdx].name;
+    addBoxTargetIdx = null;
+    renderList();
+    render();
+    setStatus('Added box to "' + targetName + '" — click Save Zones when ready!', "ok");
+  } else {
+    zones.push({
+      id: zones.length + 1,
+      name: "Room " + (zones.length + 1),
+      areaType: null,
+      rects: [newRect],
+    });
+    renderList();
+    render();
+    setStatus("Added room — name it, merge/add more boxes, or click Save Zones.", "");
+  }
 });
 
 async function loadAll() {
@@ -532,6 +684,8 @@ async function loadAll() {
     if (!mRes.ok) throw new Error(await mRes.text());
     mapData = await mRes.json();
     zones = await zRes.json();
+    selectedIndices.clear();
+    addBoxTargetIdx = null;
     buildBackground();
     renderList();
     render();
@@ -553,9 +707,11 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Save failed");
     zones = data.zones;
+    selectedIndices.clear();
+    addBoxTargetIdx = null;
     renderList();
     render();
-    setStatus("Saved " + zones.length + " zone(s)! Matter server will reload them automatically.", "ok");
+    setStatus("Saved " + zones.length + " room(s)! Matter server will reload them automatically.", "ok");
   } catch (err) {
     setStatus("Save error: " + err.message, "err");
   }
@@ -577,8 +733,6 @@ function isLocalOrigin(req) {
   }
 }
 
-let cachedMap = null;
-
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
 
@@ -590,9 +744,9 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && url.pathname === "/api/map") {
     try {
-      cachedMap = await fetchSweevaMap();
+      const mapData = await fetchSweevaMap();
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify(cachedMap));
+      res.end(JSON.stringify(mapData));
     } catch (err) {
       res.writeHead(500, { "content-type": "text/plain" });
       res.end(err.message);
@@ -627,7 +781,7 @@ const server = http.createServer(async (req, res) => {
         const zones = validateZones(JSON.parse(body));
         fs.writeFileSync(ZONES_PATH, JSON.stringify(zones, null, 2) + "\n", { mode: 0o600 });
         if (process.platform !== "win32") fs.chmodSync(ZONES_PATH, 0o600);
-        console.log(`[Zones] Saved ${zones.length} custom zone(s) to ${ZONES_PATH}`);
+        console.log(`[Zones] Saved ${zones.length} custom room(s) to ${ZONES_PATH}`);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, zones }));
       } catch (err) {
@@ -644,5 +798,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`\nTCL Sweeva Visual Zone Editor running locally at:\n  http://${HOST}:${PORT}\n`);
-  console.log("Draw boxes over your floor map, name your rooms, click 'Save Zones', then press Ctrl+C when done.");
+  console.log("Draw boxes over your floor map, merge/add boxes for L-shaped rooms, click 'Save Zones', then press Ctrl+C.");
 });

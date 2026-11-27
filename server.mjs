@@ -207,7 +207,12 @@ function loadCustomZones() {
       let name = String(z?.name ?? "").trim().slice(0, 64);
       const areaType = typeof z?.areaType === "number" && Number.isInteger(z.areaType) ? z.areaType : null;
       if (!Number.isInteger(id) || id < 1 || seenIds.has(id) || !name) continue;
-      if (!Array.isArray(z?.vertexs) || z.vertexs.length !== 4) continue;
+      const rects = Array.isArray(z?.rects) && z.rects.length > 0
+        ? z.rects.filter((r) => Array.isArray(r) && r.length === 4)
+        : Array.isArray(z?.vertexs) && z.vertexs.length === 4
+          ? [z.vertexs]
+          : [];
+      if (rects.length === 0) continue;
       let key = `${name.toLowerCase()}|${areaType}`;
       let suffix = 2;
       while (seenKeys.has(key)) {
@@ -216,7 +221,7 @@ function loadCustomZones() {
       }
       seenIds.add(id);
       seenKeys.add(key);
-      out.push({ id, name, areaType, vertexs: z.vertexs });
+      out.push({ id, name, areaType, rects });
     }
     return out;
   } catch (err) {
@@ -656,14 +661,21 @@ class TclSweevaClient {
       }));
 
     const maxForbidId = forbidZones.reduce((mx, a) => Math.max(mx, Number(a.id) || 0), 200);
-    const normalZones = zones.map((z, idx) => ({
-      id: maxForbidId + 1 + idx,
-      active: "normal",
-      mode: "default",
-      vertexs: z.vertexs,
-      name: "default",
-      tag: "default",
-    }));
+    const normalZones = [];
+    let nextId = maxForbidId + 1;
+    for (const z of zones) {
+      const rects = Array.isArray(z.rects) && z.rects.length > 0 ? z.rects : z.vertexs ? [z.vertexs] : [];
+      for (const vertexs of rects) {
+        normalZones.push({
+          id: nextId++,
+          active: "normal",
+          mode: "default",
+          vertexs,
+          name: "default",
+          tag: "default",
+        });
+      }
+    }
 
     console.log(
       `[TCL] Sending designRegion (${normalZones.length} clean zone(s), preserving ${forbidZones.length} no-go zone(s))...`
