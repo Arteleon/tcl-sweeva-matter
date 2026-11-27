@@ -11,9 +11,11 @@ import {
   RoboticVacuumCleanerDevice,
   RoboticVacuumCleanerRequirements,
 } from "@matter/main/devices/robotic-vacuum-cleaner";
+import { IdentifyServer } from "@matter/main/behaviors/identify";
 import { RvcRunModeServer } from "@matter/main/behaviors/rvc-run-mode";
 import { RvcCleanModeServer } from "@matter/main/behaviors/rvc-clean-mode";
 import { PowerSourceServer } from "@matter/main/behaviors/power-source";
+import { Identify } from "@matter/main/clusters/identify";
 import { ModeBase } from "@matter/main/clusters/mode-base";
 import { RvcRunMode } from "@matter/main/clusters/rvc-run-mode";
 import { RvcCleanMode } from "@matter/main/clusters/rvc-clean-mode";
@@ -442,7 +444,11 @@ class TclSweevaClient {
     }
   }
 
-  async invokeService(serviceId, inputParams, retried = false) {
+  locateRestoreTimer = null;
+  locateSavedVolume = null;
+  lastLocateAt = 0;
+
+  async invokeService(serviceId, inputParams, { retried = false, includeMapId = true } = {}) {
     if (process.env.MATTER_DRY_RUN) {
       console.log(`[DRY RUN] invokeService(${serviceId})`, inputParams);
       return;
@@ -453,7 +459,7 @@ class TclSweevaClient {
       ...inputParams,
       msgId: `${nowMs}_${randDigits(3)}`,
     };
-    if (this.cfg.mapId > 0) {
+    if (includeMapId && this.cfg.mapId > 0) {
       params.mapId = this.cfg.mapId;
     }
     const body = JSON.stringify({
@@ -482,7 +488,7 @@ class TclSweevaClient {
     });
     if (res.status === 403 && !retried) {
       this.session = null;
-      return this.invokeService(serviceId, inputParams, true);
+      return this.invokeService(serviceId, inputParams, { retried: true, includeMapId });
     }
     if (!res.ok) {
       throw new Error(`Sweeva invoke(${serviceId}) failed with HTTP ${res.status}`);
@@ -556,6 +562,68 @@ class TclSweevaClient {
       throw new Error(`Invalid fanMode: ${fanMode}`);
     }
     return this.updateShadowDesired({ fanMode });
+  }
+
+  async findRobot({ locateVolume = 80, restoreDelayMs = 6000 } = {}) {
+    if (process.env.MATTER_DRY_RUN) {
+      console.log("[DRY RUN] findRobot (with auto-unmute)");
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastLocateAt < 2500) {
+      if (this.locateSavedVolume !== null) {
+        this._scheduleVolumeRestore(restoreDelayMs);
+      }
+      return;
+    }
+    this.lastLocateAt = now;
+
+    if (this.locateSavedVolume === null) {
+      try {
+        const shadow = await this.getShadow();
+        const reported = shadow?.state?.reported;
+        const origVol = typeof reported?.volumeValue === "number" ? reported.volumeValue : 50;
+        const origSwitch = typeof reported?.volumeSwitch === "number" ? reported.volumeSwitch : 0;
+        if (origVol < 30 || origSwitch === 1) {
+          this.locateSavedVolume = { volumeValue: origVol, volumeSwitch: origSwitch };
+          console.log(`[TCL] Temporarily unmuting (${origVol} -> ${locateVolume}) for Find Robot...`);
+          await this.updateShadowDesired({ volumeValue: locateVolume, volumeSwitch: 0 });
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      } catch (err) {
+        console.warn("[TCL] Could not check/unmute volume before findRobot:", err.message);
+      }
+    }
+
+    await this.invokeService("findRobot", { find: 1 }, { includeMapId: false });
+
+    if (this.locateSavedVolume !== null) {
+      this._scheduleVolumeRestore(restoreDelayMs);
+    }
+  }
+
+  _scheduleVolumeRestore(delayMs) {
+    if (this.locateRestoreTimer) clearTimeout(this.locateRestoreTimer);
+    this.locateRestoreTimer = setTimeout(async () => {
+      this.locateRestoreTimer = null;
+      await this.restoreVolumeIfNeeded();
+    }, delayMs);
+  }
+
+  async restoreVolumeIfNeeded() {
+    if (this.locateRestoreTimer) {
+      clearTimeout(this.locateRestoreTimer);
+      this.locateRestoreTimer = null;
+    }
+    if (this.locateSavedVolume === null) return;
+    const saved = this.locateSavedVolume;
+    this.locateSavedVolume = null;
+    try {
+      console.log(`[TCL] Restoring original volume (volumeValue=${saved.volumeValue}, volumeSwitch=${saved.volumeSwitch})`);
+      await this.updateShadowDesired(saved);
+    } catch (err) {
+      console.warn("[TCL] Volume restore warning:", err.message);
+    }
   }
 }
 
@@ -821,12 +889,23 @@ async function main() {
     }
   }
 
+  class SweevaIdentifyServer extends IdentifyServer {
+    identify({ identifyTime }) {
+      super.identify({ identifyTime });
+      if (identifyTime > 0) {
+        console.log(`[Matter] Command -> Play Sound to Locate (identifyTime=${identifyTime}s)`);
+        tcl.findRobot().catch((err) => console.error("[Matter] findRobot error:", err.message));
+      }
+    }
+  }
+
   const BatteryPowerSourceServer = PowerSourceServer.with(
     PowerSource.Feature.Battery,
     PowerSource.Feature.Rechargeable
   );
 
   const SweevaVacuumDevice = RoboticVacuumCleanerDevice.with(
+    SweevaIdentifyServer,
     SweevaRunModeServer,
     SweevaCleanModeServer,
     SweevaOperationalStateServer,
@@ -865,6 +944,9 @@ async function main() {
 
   vacuumEndpoint = new Endpoint(SweevaVacuumDevice, {
     id: "vacuum",
+    identify: {
+      identifyType: Identify.IdentifyType.AudibleBeep,
+    },
     rvcRunMode: {
       supportedModes: [
         { label: "Idle", mode: 0, modeTags: [{ value: RvcRunMode.ModeTag.Idle }] },
@@ -916,6 +998,8 @@ async function main() {
       status: PowerSource.PowerSourceStatus.Active,
       order: 0,
       description: "Battery",
+      batPresent: true,
+      batReplacementNeeded: false,
       batPercentRemaining: 200,
       batChargeLevel: PowerSource.BatChargeLevel.Ok,
       batChargeState: PowerSource.BatChargeState.IsAtFullCharge,
@@ -1029,6 +1113,7 @@ async function main() {
     clearInterval(pollTimer);
     console.log("\nShutting down Matter server...");
     try {
+      await tcl.restoreVolumeIfNeeded();
       await node.close();
     } finally {
       process.exit(0);

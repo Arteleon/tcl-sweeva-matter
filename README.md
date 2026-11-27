@@ -6,6 +6,7 @@ Expose your **TCL Sweeva** robot vacuum (tested live on **TCL Sweeva 6500**) dir
 
 - **Native Robot Vacuum tile in Apple Home** (iOS 18.4+ with an Apple TV or HomePod as Home Hub)
 - **Start Cleaning & Send to Dock** via TCL's AWS IoT service commands (`houseClean`, `chargeSwitch`)
+- **Play Sound to Locate (`Identify`)** via `findRobot` — automatically unmutes the robot temporarily if its voice volume is muted (`< 30` or muted), plays the locator chime, and restores your original volume 6 seconds later
 - **4-Level Suction Control** (even mid-clean via `DirectModeChange`):
   | Apple Home Label | Sweeva Suction Level | `fanMode` |
   |---|---|---|
