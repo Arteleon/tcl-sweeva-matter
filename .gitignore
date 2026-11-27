@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+zones.json
 
 # Matter commissioning fabric keys & persistent storage (NEVER commit)
 matter-storage/

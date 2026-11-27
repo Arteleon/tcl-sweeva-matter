@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
+    "zones": "node zones-editor.mjs",
     "dry-run": "MATTER_DRY_RUN=1 node server.mjs"
   },
   "keywords": [

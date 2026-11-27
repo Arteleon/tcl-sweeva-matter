@@ -5,7 +5,8 @@ Expose your **TCL Sweeva** robot vacuum (tested live on **TCL Sweeva 6500**) dir
 ## Features
 
 - **Native Robot Vacuum tile in Apple Home** (iOS 18.4+ with an Apple TV or HomePod as Home Hub)
-- **Start Cleaning & Send to Dock** via TCL's AWS IoT service commands (`houseClean`, `chargeSwitch`)
+- **Start, Pause, Resume & Send to Dock** via TCL's AWS IoT commands (`houseClean`, `cleanSwitch`, `chargeSwitch`) — true pause/resume in place separate from docking
+- **Custom Room / Area Cleaning (`ServiceArea`)** — includes a built-in localhost visual floor-map editor (`npm run zones`) so you can draw your own named rooms/areas on your Sweeva's real LiDAR map and trigger them natively in Apple Home & Siri (always preserving your existing No-Go zones!)
 - **Play Sound to Locate (`Identify`)** via `findRobot` — automatically unmutes the robot temporarily if its voice volume is muted (`< 30` or muted), plays the locator chime, and restores your original volume 6 seconds later
 - **4-Level Suction Control** (even mid-clean via `DirectModeChange`):
   | Apple Home Label | Sweeva Suction Level | `fanMode` |
@@ -39,6 +40,18 @@ npm start
    - Your vacuum (`deviceId`, `productKey`, `mapId`) and a **unique random Matter pairing passcode/discriminator** are automatically discovered/generated and saved to `.env` (`chmod 600`).
 2. Scan the printed **Matter QR code** in **Apple Home (`+` → Add Accessory)** (or enter the displayed manual pairing code).
    - If iOS shows *"Uncertified Accessory"*, tap **Add Anyway** (standard for self-hosted Matter bridges).
+
+## Custom Rooms / Area Cleaning (Visual Map Editor)
+
+TCL's native app often loses or fails to split rooms. You can define your own permanent named rooms/areas directly on your Sweeva's floor map and expose them natively in Apple Home:
+
+```bash
+npm run zones
+```
+
+1. Open `http://127.0.0.1:8765` in your browser (bound strictly to localhost).
+2. Click & drag rectangles over your floor plan, name each room (e.g., *Living Room*, *Kitchen*, *Hallway*), pick an optional room icon type, and click **Save Zones**.
+3. Zones are saved to `zones.json` (`chmod 600`, gitignored) and hot-reloaded into Matter's `ServiceArea` cluster — your existing red No-Go zones from the TCL app are automatically preserved on every zone clean.
 
 ## Run Automatically in the Background
 

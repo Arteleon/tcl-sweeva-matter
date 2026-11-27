@@ -14,6 +14,7 @@ import {
 import { IdentifyServer } from "@matter/main/behaviors/identify";
 import { RvcRunModeServer } from "@matter/main/behaviors/rvc-run-mode";
 import { RvcCleanModeServer } from "@matter/main/behaviors/rvc-clean-mode";
+import { ServiceAreaServer } from "@matter/main/behaviors/service-area";
 import { PowerSourceServer } from "@matter/main/behaviors/power-source";
 import { Identify } from "@matter/main/clusters/identify";
 import { ModeBase } from "@matter/main/clusters/mode-base";
@@ -25,6 +26,7 @@ import qrcode from "qrcode-terminal";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_PATH = process.env.TCL_ENV_PATH || path.join(__dirname, ".env");
+const ZONES_PATH = process.env.TCL_ZONES_PATH || path.join(__dirname, "zones.json");
 const STORAGE_DIR = process.env.MATTER_STORAGE_DIR || path.join(__dirname, "matter-storage");
 
 const LOGIN_URL = "https://pa.account.tcl.com/account/login?clientId=54148614";
@@ -190,6 +192,52 @@ async function fetchWithTimeout(url, options = {}) {
     ...options,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
+}
+
+function loadCustomZones() {
+  if (!fs.existsSync(ZONES_PATH)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(ZONES_PATH, "utf8"));
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seenIds = new Set();
+    const seenKeys = new Set();
+    for (const z of raw) {
+      const id = Number(z?.id);
+      let name = String(z?.name ?? "").trim().slice(0, 64);
+      const areaType = typeof z?.areaType === "number" && Number.isInteger(z.areaType) ? z.areaType : null;
+      if (!Number.isInteger(id) || id < 1 || seenIds.has(id) || !name) continue;
+      if (!Array.isArray(z?.vertexs) || z.vertexs.length !== 4) continue;
+      let key = `${name.toLowerCase()}|${areaType}`;
+      let suffix = 2;
+      while (seenKeys.has(key)) {
+        name = `${name.slice(0, 58)} (${suffix++})`;
+        key = `${name.toLowerCase()}|${areaType}`;
+      }
+      seenIds.add(id);
+      seenKeys.add(key);
+      out.push({ id, name, areaType, vertexs: z.vertexs });
+    }
+    return out;
+  } catch (err) {
+    console.warn("[Zones] Could not parse zones.json:", err.message);
+    return [];
+  }
+}
+
+function toMatterAreas(zones) {
+  return zones.map((z) => ({
+    areaId: z.id,
+    mapId: null,
+    areaInfo: {
+      locationInfo: {
+        locationName: z.name,
+        floorNumber: null,
+        areaType: z.areaType,
+      },
+      landmarkInfo: null,
+    },
+  }));
 }
 
 function loadEnvFile() {
@@ -553,8 +601,90 @@ class TclSweevaClient {
     return this.invokeService("houseClean", { cleanTimes, cleanMode: 0 });
   }
 
+  pauseCleaning() {
+    return this.invokeService("cleanSwitch", { value: 0 });
+  }
+
+  resumeCleaning() {
+    return this.invokeService("cleanSwitch", { value: 1 });
+  }
+
   returnToDock() {
     return this.invokeService("chargeSwitch", { value: 1 });
+  }
+
+  async getCurrentMap(retried = false) {
+    if (process.env.MATTER_DRY_RUN) return null;
+    const { cloudUrl, saasToken } = await this.getSession(retried);
+    const res = await fetchWithTimeout(
+      `${cloudUrl}/v3/thing/current-map/get?device_id=${encodeURIComponent(this.cfg.deviceId)}`,
+      {
+        method: "GET",
+        headers: signedTclHeaders(saasToken),
+      }
+    );
+    if ((res.status === 401 || res.status === 403) && !retried) {
+      this.session = null;
+      return this.getCurrentMap(true);
+    }
+    if (!res.ok) {
+      throw new Error(`Sweeva getCurrentMap failed with HTTP ${res.status}`);
+    }
+    return (await res.json())?.data?.mapData || null;
+  }
+
+  async cleanZones(zones, cleanTimes = 1) {
+    if (!zones || zones.length === 0) {
+      return this.startCleaning(cleanTimes);
+    }
+    if (process.env.MATTER_DRY_RUN) {
+      console.log("[DRY RUN] cleanZones:", zones.map((z) => z.name));
+      return;
+    }
+    // Always fetch live map first so ALL existing no-go ("forbid") zones are preserved untouched!
+    const mapData = await this.getCurrentMap();
+    const activeMapId = Number(mapData?.mapId) || this.cfg.mapId;
+    const forbidZones = (mapData?.area || [])
+      .filter((a) => a.active === "forbid")
+      .map((a) => ({
+        id: a.id,
+        active: "forbid",
+        mode: a.mode || "default",
+        vertexs: a.vertexs,
+        name: a.name || "default",
+        tag: a.tag || "default",
+      }));
+
+    const maxForbidId = forbidZones.reduce((mx, a) => Math.max(mx, Number(a.id) || 0), 200);
+    const normalZones = zones.map((z, idx) => ({
+      id: maxForbidId + 1 + idx,
+      active: "normal",
+      mode: "default",
+      vertexs: z.vertexs,
+      name: "default",
+      tag: "default",
+    }));
+
+    console.log(
+      `[TCL] Sending designRegion (${normalZones.length} clean zone(s), preserving ${forbidZones.length} no-go zone(s))...`
+    );
+    await this.invokeService(
+      "designRegion",
+      {
+        areaInfo: {
+          autoAreaValue: [],
+          value: [...normalZones, ...forbidZones],
+          mapId: activeMapId,
+        },
+      },
+      { includeMapId: false }
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    await this.invokeService("regionClean", {
+      regionArray: normalZones.map((z) => z.id),
+      cleanMode: 1,
+      cleanTimes,
+    });
   }
 
   setFanMode(fanMode) {
@@ -805,7 +935,14 @@ async function main() {
   }
 
   const FAN_MODE_LABELS = ["Quiet", "Standard", "Strong", "Max"];
+  let customZones = loadCustomZones();
+  let zonesById = new Map(customZones.map((z) => [z.id, z]));
+  if (customZones.length > 0) {
+    console.log(`[Zones] Loaded ${customZones.length} custom room/area zone(s): ${customZones.map((z) => z.name).join(", ")}`);
+  }
   let vacuumEndpoint = null;
+
+  class SweevaServiceAreaServer extends ServiceAreaServer {}
 
   class SweevaCleanModeServer extends RvcCleanModeServer.with(RvcCleanMode.Feature.DirectModeChange) {
     async changeToMode({ newMode }) {
@@ -831,8 +968,15 @@ async function main() {
       }
       try {
         if (newMode === 1) {
-          console.log("[Matter] Command -> Start Cleaning");
-          await tcl.startCleaning(1);
+          const selectedIds = this.agent.get(SweevaServiceAreaServer).state.selectedAreas ?? [];
+          const selectedZones = selectedIds.map((id) => zonesById.get(id)).filter(Boolean);
+          if (selectedZones.length > 0) {
+            console.log(`[Matter] Command -> Clean Zone(s): ${selectedZones.map((z) => z.name).join(", ")}`);
+            await tcl.cleanZones(selectedZones, 1);
+          } else {
+            console.log("[Matter] Command -> Start Whole-House Cleaning");
+            await tcl.startCleaning(1);
+          }
           this.agent.get(SweevaOperationalStateServer).state.operationalState =
             RvcOperationalState.OperationalState.Running;
         } else if (newMode === 0) {
@@ -863,11 +1007,10 @@ async function main() {
     }
 
     async pause() {
-      console.log("[Matter] Command -> Pause (routing to Dock)");
+      console.log("[Matter] Command -> Pause (cleanSwitch=0)");
       try {
-        await tcl.returnToDock();
-        this.state.operationalState = RvcOperationalState.OperationalState.SeekingCharger;
-        this.agent.get(SweevaRunModeServer).state.currentMode = 0;
+        await tcl.pauseCleaning();
+        this.state.operationalState = RvcOperationalState.OperationalState.Paused;
         return { commandResponseState: { errorStateId: RvcOperationalState.ErrorState.NoError } };
       } catch (err) {
         console.error("[Matter] pause error:", err.message);
@@ -876,11 +1019,22 @@ async function main() {
     }
 
     async resume() {
-      console.log("[Matter] Command -> Resume (houseClean)");
+      const wasPaused = this.state.operationalState === RvcOperationalState.OperationalState.Paused;
+      console.log(`[Matter] Command -> Resume (${wasPaused ? "cleanSwitch=1" : "start"})`);
       try {
-        await tcl.startCleaning(1);
+        if (wasPaused) {
+          await tcl.resumeCleaning();
+        } else {
+          const selectedIds = this.agent.get(SweevaServiceAreaServer).state.selectedAreas ?? [];
+          const selectedZones = selectedIds.map((id) => zonesById.get(id)).filter(Boolean);
+          if (selectedZones.length > 0) {
+            await tcl.cleanZones(selectedZones, 1);
+          } else {
+            await tcl.startCleaning(1);
+          }
+          this.agent.get(SweevaRunModeServer).state.currentMode = 1;
+        }
         this.state.operationalState = RvcOperationalState.OperationalState.Running;
-        this.agent.get(SweevaRunModeServer).state.currentMode = 1;
         return { commandResponseState: { errorStateId: RvcOperationalState.ErrorState.NoError } };
       } catch (err) {
         console.error("[Matter] resume error:", err.message);
@@ -909,6 +1063,7 @@ async function main() {
     SweevaRunModeServer,
     SweevaCleanModeServer,
     SweevaOperationalStateServer,
+    SweevaServiceAreaServer,
     BatteryPowerSourceServer
   );
 
@@ -946,6 +1101,11 @@ async function main() {
     id: "vacuum",
     identify: {
       identifyType: Identify.IdentifyType.AudibleBeep,
+    },
+    serviceArea: {
+      supportedAreas: toMatterAreas(customZones),
+      selectedAreas: [],
+      currentArea: null,
     },
     rvcRunMode: {
       supportedModes: [
@@ -1106,11 +1266,41 @@ async function main() {
   await syncFromShadow();
   const pollTimer = setInterval(syncFromShadow, cfg.pollIntervalSec * 1000);
 
+  // Hot-reload custom zones whenever zones.json is updated by zones-editor.mjs
+  let reloadTimer = null;
+  let watcher = null;
+  const zonesDir = path.dirname(ZONES_PATH);
+  const zonesBase = path.basename(ZONES_PATH);
+  try {
+    watcher = fs.watch(zonesDir, (_ev, fname) => {
+      if (fname && fname !== zonesBase) return;
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(async () => {
+        try {
+          customZones = loadCustomZones();
+          zonesById = new Map(customZones.map((z) => [z.id, z]));
+          await vacuumEndpoint.set({
+            serviceArea: {
+              selectedAreas: [],
+              currentArea: null,
+              supportedAreas: toMatterAreas(customZones),
+            },
+          });
+          console.log(`[Zones] Hot-reloaded ${customZones.length} zone(s) into Matter ServiceArea!`);
+        } catch (err) {
+          console.warn("[Zones] Hot-reload warning:", err.message);
+        }
+      }, 300);
+    });
+  } catch {}
+
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(pollTimer);
+    if (reloadTimer) clearTimeout(reloadTimer);
+    if (watcher) watcher.close();
     console.log("\nShutting down Matter server...");
     try {
       await tcl.restoreVolumeIfNeeded();
